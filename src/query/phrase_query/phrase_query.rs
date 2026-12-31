@@ -82,8 +82,9 @@ impl PhraseQuery {
     /// phrase at a single point. The difference between the largest and smallest aligned positions
     /// must be at most the slop.
     ///
-    /// Repeated terms require distinct positions. A match consumes one occurrence per
-    /// query slot, so overlapping matches such as "a a" in "a a a" are counted twice.
+    /// Repeated terms require distinct occurrences. They may share a document position
+    /// only if their query offsets are equal. A match consumes one occurrence per query
+    /// slot, so overlapping matches such as "a a" in "a a a" are counted twice.
     /// By default the slop is 0, preserving the query's relative token offsets.
     pub fn set_slop(&mut self, value: u32) {
         self.slop = value;
@@ -281,10 +282,18 @@ impl SingleDocumentEvaluator for PhraseSingleDocumentEvaluator {
             }
         }
 
+        let uses_window = self.matcher.uses_window();
         let adjusted_positions = &mut self.adjusted_positions;
         let load_positions = |index: usize, output: &mut Vec<u32>| {
-            // Each distinct term is loaded at most once per evaluation.
-            std::mem::swap(output, &mut adjusted_positions[index]);
+            if uses_window {
+                // Each distinct term has its own window buffer.
+                std::mem::swap(output, &mut adjusted_positions[index]);
+            } else {
+                // Exact intersection shares its right buffer across terms. Swapping would
+                // spread a frequent term's capacity to other terms on successive documents.
+                output.clear();
+                output.extend_from_slice(&adjusted_positions[index]);
+            }
         };
         let Some(bm25_weight) = &self.bm25_weight else {
             return if self.matcher.phrase_exists(load_positions) {
@@ -317,4 +326,49 @@ impl SingleDocumentEvaluator for PhraseSingleDocumentEvaluator {
     fn required_fields(&self) -> Option<&[Field]> {
         Some(std::slice::from_ref(&self.field))
     }
+}
+
+#[test]
+fn exact_phrase_reuse_keeps_rare_term_buffers_small() -> crate::Result<()> {
+    use crate::query::SingleDocumentPreparer;
+    use crate::schema::{Schema, TEXT};
+    use crate::tokenizer::TokenizerManager;
+
+    let mut schema = Schema::builder();
+    let field = schema.add_text_field("text", TEXT);
+    let schema = schema.build();
+    let mut preparer =
+        SingleDocumentPreparer::for_fields(&schema, &TokenizerManager::default(), &[field])?;
+    let phrase_terms: Vec<_> = ["a", "b", "c", "d"]
+        .into_iter()
+        .map(|word| Term::from_field_text(field, word))
+        .enumerate()
+        .collect();
+    let mut evaluator = PhraseSingleDocumentEvaluator {
+        matcher: PhraseMatcher::for_terms(&phrase_terms, 0),
+        max_offset: phrase_terms.len() - 1,
+        adjusted_positions: vec![Vec::new(); phrase_terms.len()],
+        phrase_terms,
+        field,
+        has_fieldnorms: true,
+        bm25_weight: None,
+    };
+
+    let warmup = preparer.prepare(&doc!(field => "a b c d"))?;
+    for _ in 0..2 {
+        assert_eq!(evaluator.evaluate(&warmup)?, DocumentEvaluation::Match(1.0));
+    }
+    let rare_capacities =
+        |e: &PhraseSingleDocumentEvaluator| [0, 2, 3].map(|i| e.adjusted_positions[i].capacity());
+    let initial = rare_capacities(&evaluator);
+    // The shared right-hand intersection buffer must not carry b's capacity into c or d.
+    let document = preparer.prepare(&doc!(field => format!("a b c d{}", " b".repeat(1024))))?;
+    for _ in 0..4 {
+        assert_eq!(
+            evaluator.evaluate(&document)?,
+            DocumentEvaluation::Match(1.0)
+        );
+        assert_eq!(rare_capacities(&evaluator), initial);
+    }
+    Ok(())
 }

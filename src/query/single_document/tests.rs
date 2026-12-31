@@ -9,14 +9,16 @@ use crate::core::json_utils::JsonTermWriter;
 use crate::fieldnorm::FieldNormReader;
 use crate::query::{
     AllQuery, Bm25StatisticsProvider, BooleanQuery, BoostQuery, ConstScoreQuery, EmptyQuery,
-    EnableScoring, FuzzyTermQuery, Occur, PhrasePrefixQuery, PhraseQuery, Query, RegexQuery,
-    TermQuery, TermSetQuery,
+    EnableScoring, FuzzyTermQuery, Occur, PhrasePrefixQuery, PhraseQuery, Query, QueryParser,
+    RegexQuery, TermQuery, TermSetQuery,
 };
 use crate::schema::{
     Field, IndexRecordOption, OwnedValue, Schema, TextFieldIndexing, TextOptions, Type, INDEXED,
     STORED, STRING, TEXT,
 };
-use crate::tokenizer::{PreTokenizedString, Token, TokenizerManager, WhitespaceTokenizer};
+use crate::tokenizer::{
+    NgramTokenizer, PreTokenizedString, Token, TokenizerManager, WhitespaceTokenizer,
+};
 use crate::{DocSet, Index, IndexWriter, TantivyDocument, TantivyError, Term, TERMINATED};
 
 struct TestStatistics {
@@ -1596,6 +1598,67 @@ fn phrase_aligns_large_offsets_without_overflowing_postings() -> crate::Result<(
             assert_eq!(
                 evaluator.evaluate(&prepared)? != DocumentEvaluation::NoMatch,
                 expected
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_ngrams_at_the_same_position_respect_query_offsets() -> crate::Result<()> {
+    let (schema, field) = text_schema();
+    let index = Index::create_in_ram(schema.clone());
+    index
+        .tokenizers()
+        .register("default", NgramTokenizer::all_ngrams(2, 2)?);
+    let mut writer: IndexWriter = index.writer_for_tests()?;
+    let mut preparer = preparer_for_fields(&schema, index.tokenizers(), &[field])?;
+    let banana = doc!(field => "banana");
+    let bana = doc!(field => "bana");
+    let prepared_banana = preparer.prepare(&banana)?;
+    let prepared_bana = preparer.prepare(&bana)?;
+    writer.add_document(banana)?;
+    writer.add_document(bana)?;
+    writer.commit()?;
+    let searcher = index.reader()?.searcher();
+
+    // All bigrams have position zero. Only "banana" has two entries each for "an" and "na".
+    let parser = QueryParser::for_index(&index, vec![field]);
+    let an = Term::from_field_text(field, "an");
+    let mut different_offsets = PhraseQuery::new(vec![an.clone(), an]);
+    different_offsets.set_slop(1);
+    for (query, matches_banana) in [
+        (parser.parse_query(r#""banana""#)?, true),
+        (parser.parse_query(r#""banana"~1"#)?, true),
+        (Box::new(different_offsets) as Box<dyn Query>, false),
+    ] {
+        for (scoring, context) in [
+            (
+                EnableScoring::disabled_from_searcher(&searcher),
+                SingleDocumentEvaluationContext::without_scoring(&schema),
+            ),
+            (
+                EnableScoring::enabled_from_searcher(&searcher),
+                SingleDocumentEvaluationContext::with_scoring(&schema, &searcher),
+            ),
+        ] {
+            let mut scorer = query
+                .weight(scoring)?
+                .scorer(searcher.segment_reader(0), 1.0)?;
+            let mut evaluator = query.single_document_evaluator(context)?;
+            let expected = if matches_banana {
+                assert_eq!(scorer.doc(), 0);
+                let score = scorer.score();
+                scorer.advance();
+                DocumentEvaluation::Match(score)
+            } else {
+                DocumentEvaluation::NoMatch
+            };
+            assert_eq!(scorer.doc(), TERMINATED);
+            assert_eq!(evaluator.evaluate(&prepared_banana)?, expected);
+            assert_eq!(
+                evaluator.evaluate(&prepared_bana)?,
+                DocumentEvaluation::NoMatch
             );
         }
     }

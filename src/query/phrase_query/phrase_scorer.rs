@@ -149,7 +149,6 @@ fn intersection(left: &mut Vec<u32>, right: &[u32]) {
 /// Each slot aligns raw positions by its own query offset, even when several
 /// occurrences of one term share a single posting list.
 struct Slot {
-    posting: usize,
     first: usize,
     previous: Option<usize>,
     shift: i64,
@@ -157,6 +156,9 @@ struct Slot {
 
 struct PositionWindow {
     slots: Vec<Slot>,
+    // (posting, query slot) for each distinct term, in increasing document frequency.
+    // Single-document evaluation already has positions in query order.
+    segment_postings: Vec<(usize, usize)>,
     positions: Vec<Vec<u32>>,
     cursors: Vec<usize>,
     slop: i64,
@@ -166,7 +168,6 @@ impl PositionWindow {
     fn new(num_terms: usize, slop: u32) -> Self {
         let slots = (0..num_terms)
             .map(|i| Slot {
-                posting: i,
                 first: i,
                 previous: None,
                 shift: 0,
@@ -174,19 +175,55 @@ impl PositionWindow {
             .collect();
         Self {
             slots,
+            segment_postings: Vec::new(),
             positions: vec![Vec::new(); num_terms],
             cursors: vec![0; num_terms],
             slop: i64::from(slop),
         }
     }
 
+    fn set_segment_postings(&mut self, ordinals: impl Iterator<Item = usize>) {
+        self.segment_postings = ordinals
+            .enumerate()
+            .filter(|&(_, i)| self.slots[i].previous.is_none())
+            .collect();
+    }
+
+    // If the aligned ranges are farther apart than the slop, no pair can match.
+    // Otherwise the full window still needs to check the individual positions.
+    fn rare_terms_may_match(&self) -> bool {
+        let range = |rank: usize| {
+            let (_, i) = self.segment_postings[rank];
+            let positions = &self.positions[i];
+            let shift = self.slots[i].shift;
+            Some((
+                i64::from(*positions.first()?) + shift,
+                i64::from(*positions.last()?) + shift,
+            ))
+        };
+        let (Some((a_min, a_max)), Some((b_min, b_max))) = (range(0), range(1)) else {
+            return false;
+        };
+        a_min.max(b_min) - a_max.min(b_max) <= self.slop
+    }
+
     /// A common window of aligned positions budgets gaps across the entire phrase.
     /// Shifting a pair of adjacent terms past one another costs two positions.
     /// Each cursor advances monotonically, independently of posting-list order.
     fn count(&mut self, mut load: impl FnMut(usize, &mut Vec<u32>), stop_at_first: bool) -> u32 {
-        for (i, slot) in self.slots.iter().enumerate() {
-            if slot.previous.is_none() {
-                load(slot.posting, &mut self.positions[i]);
+        if self.segment_postings.is_empty() {
+            for (i, slot) in self.slots.iter().enumerate() {
+                if slot.previous.is_none() {
+                    load(i, &mut self.positions[i]);
+                }
+            }
+        } else {
+            for (n, &(posting, i)) in self.segment_postings.iter().enumerate() {
+                // Check the two rarest terms before decoding the remaining positions.
+                if n == 2 && !self.rare_terms_may_match() {
+                    return 0;
+                }
+                load(posting, &mut self.positions[i]);
             }
         }
         self.cursors.fill(0);
@@ -199,9 +236,12 @@ impl PositionWindow {
                 let positions = &self.positions[slot.first];
                 let mut required = lower - slot.shift;
                 if let Some(previous) = slot.previous {
-                    // A document position cannot satisfy two occurrences of a term.
                     let prev = self.cursors[previous];
-                    required = required.max(i64::from(positions[prev]) + 1);
+                    // Stacked tokens (e.g. n-grams) can share a position only when their
+                    // query offsets coincide. Each still needs its own posting entry.
+                    if slot.shift != self.slots[previous].shift {
+                        required = required.max(i64::from(positions[prev]) + 1);
+                    }
                     self.cursors[i] = self.cursors[i].max(prev + 1);
                 }
                 let cursor = &mut self.cursors[i];
@@ -272,9 +312,13 @@ impl PhraseMatcher {
         matcher
     }
 
+    pub(super) fn uses_window(&self) -> bool {
+        self.window.is_some()
+    }
+
     /// Only the exact intersection path reads pre-aligned postings.
     pub(crate) fn posting_offset(&self, offset: usize) -> u32 {
-        if self.window.is_some() {
+        if self.uses_window() {
             0
         } else {
             offset as u32
@@ -366,12 +410,11 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
             })
             .collect::<Vec<_>>();
         let mut intersection_docset = Intersection::new(postings_with_offsets);
-        // Intersection sorts by document frequency. Keep the windows in query order.
+        // Decode in document-frequency order, but match and count in query order.
         if let Some(window) = &mut matcher.window {
-            for posting in 0..num_docsets {
-                let ordinal = intersection_docset.docset_mut_specialized(posting).ordinal;
-                window.slots[ordinal].posting = posting;
-            }
+            window.set_segment_postings(
+                (0..num_docsets).map(|i| intersection_docset.docset_mut_specialized(i).ordinal),
+            );
         }
         let mut scorer = PhraseScorer {
             intersection_docset,
@@ -511,6 +554,44 @@ mod tests {
         check_window(&[&[1], &[2], &[1]], 1, 1);
         check_window(&[&[1], &[3], &[2]], 1, 0);
         check_window(&[&[1], &[3], &[2]], 2, 1);
+    }
+
+    #[test]
+    fn test_window_skips_later_postings_only_for_disjoint_ranges() {
+        let field = crate::schema::Field::from_field_id(0);
+        let terms: Vec<_> = ["a", "b", "c", "c"]
+            .into_iter()
+            .map(|word| Term::from_field_text(field, word))
+            .enumerate()
+            .collect();
+        let mut matcher = PhraseMatcher::for_terms(&terms, 1);
+        let window = matcher.window.as_mut().unwrap();
+        // Postings are ordered c, c, a, b. The two c slots share posting 0.
+        window.set_segment_postings([2, 3, 0, 1].into_iter());
+        for stop_at_first in [false, true] {
+            for (c, b, expected, loads) in [
+                ([4, 5], 1, 0, &[0, 2][..]),    // a and c are too far apart
+                ([3, 4], 1, 1, &[0, 2, 3][..]), // exactly at the slop boundary
+                ([2, 3], 8, 0, &[0, 2, 3][..]), // a and c fit, but b does not
+            ] {
+                let mut loaded = Vec::new();
+                let count = window.count(
+                    |posting, output| {
+                        loaded.push(posting);
+                        output.clear();
+                        output.extend_from_slice(match posting {
+                            0 => &c,
+                            2 => &[0],
+                            3 => std::slice::from_ref(&b),
+                            _ => unreachable!(),
+                        });
+                    },
+                    stop_at_first,
+                );
+                assert_eq!(loaded, loads);
+                assert_eq!(count, expected);
+            }
+        }
     }
 }
 
