@@ -159,6 +159,8 @@ struct PositionWindow {
     // (posting, query slot) for each distinct term, in increasing document frequency.
     // Single-document evaluation already has positions in query order.
     segment_postings: Vec<(usize, usize)>,
+    // (posting, minimum term frequency) for repeated terms only.
+    repeated_terms: Vec<(usize, usize)>,
     positions: Vec<Vec<u32>>,
     cursors: Vec<usize>,
     slop: i64,
@@ -176,6 +178,7 @@ impl PositionWindow {
         Self {
             slots,
             segment_postings: Vec::new(),
+            repeated_terms: Vec::new(),
             positions: vec![Vec::new(); num_terms],
             cursors: vec![0; num_terms],
             slop: i64::from(slop),
@@ -187,24 +190,60 @@ impl PositionWindow {
             .enumerate()
             .filter(|&(_, i)| self.slots[i].previous.is_none())
             .collect();
+        if self.segment_postings.len() < self.slots.len() {
+            let mut occurrences = vec![0; self.slots.len()];
+            for slot in &self.slots {
+                occurrences[slot.first] += 1;
+            }
+            self.repeated_terms = self
+                .segment_postings
+                .iter()
+                .filter_map(|&(posting, i)| {
+                    (occurrences[i] > 1).then_some((posting, occurrences[i]))
+                })
+                .collect();
+        }
     }
 
-    // If the aligned ranges are farther apart than the slop, no pair can match.
-    // Otherwise the full window still needs to check the individual positions.
+    // Any full match must include a pair of aligned positions within the slop.
+    // Read only these two lists and leave the full window's cursors untouched.
     fn rare_terms_may_match(&self) -> bool {
-        let range = |rank: usize| {
+        let list = |rank: usize| {
             let (_, i) = self.segment_postings[rank];
-            let positions = &self.positions[i];
-            let shift = self.slots[i].shift;
-            Some((
-                i64::from(*positions.first()?) + shift,
-                i64::from(*positions.last()?) + shift,
-            ))
+            (&self.positions[i], self.slots[i].shift)
         };
-        let (Some((a_min, a_max)), Some((b_min, b_max))) = (range(0), range(1)) else {
+        let (a, a_shift) = list(0);
+        let (b, b_shift) = list(1);
+        let (Some(&a_last), Some(&b_last)) = (a.last(), b.last()) else {
             return false;
         };
-        a_min.max(b_min) - a_max.min(b_max) <= self.slop
+        let a_end = i64::from(a_last) + a_shift;
+        let b_end = i64::from(b_last) + b_shift;
+        if a_end + self.slop < i64::from(b[0]) + b_shift
+            || b_end + self.slop < i64::from(a[0]) + a_shift
+        {
+            return false;
+        }
+        // Low document frequency does not imply short lists in this document.
+        // Avoid scanning twice on late hits. The last pair is already in hand.
+        const MAX_PAIR_POSITIONS: usize = 8;
+        if a.len() + b.len() > MAX_PAIR_POSITIONS || (a_end - b_end).abs() <= self.slop {
+            return true;
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() && j < b.len() {
+            let left = i64::from(a[i]) + a_shift;
+            let right = i64::from(b[j]) + b_shift;
+            if (left - right).abs() <= self.slop {
+                return true;
+            }
+            if left < right {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        false
     }
 
     /// A common window of aligned positions budgets gaps across the entire phrase.
@@ -439,6 +478,17 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
 
     fn phrase_match(&mut self) -> bool {
         let intersection_docset = &mut self.intersection_docset;
+        // Frequencies are already available in the current postings block. Check all
+        // repeats before decoding positions, even if a repeated term sorts last.
+        if let Some(window) = &self.matcher.window {
+            for &(posting, required) in &window.repeated_terms {
+                let term = intersection_docset.docset_mut_specialized(posting);
+                if (term.postings.term_freq() as usize) < required {
+                    self.phrase_count = 0;
+                    return false;
+                }
+            }
+        }
         let load_positions = |index: usize, output: &mut Vec<u32>| {
             intersection_docset
                 .docset_mut_specialized(index)
@@ -557,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    fn test_window_skips_later_postings_only_for_disjoint_ranges() {
+    fn test_window_skips_later_postings_when_no_pair_fits() {
         let field = crate::schema::Field::from_field_id(0);
         let terms: Vec<_> = ["a", "b", "c", "c"]
             .into_iter()
@@ -569,10 +619,12 @@ mod tests {
         // Postings are ordered c, c, a, b. The two c slots share posting 0.
         window.set_segment_postings([2, 3, 0, 1].into_iter());
         for stop_at_first in [false, true] {
-            for (c, b, expected, loads) in [
-                ([4, 5], 1, 0, &[0, 2][..]),    // a and c are too far apart
-                ([3, 4], 1, 1, &[0, 2, 3][..]), // exactly at the slop boundary
-                ([2, 3], 8, 0, &[0, 2, 3][..]), // a and c fit, but b does not
+            for (c, a, b, expected, loads) in [
+                ([4, 5], &[0][..], 1, 0, &[0, 2][..]),     // disjoint ranges
+                ([5, 6], &[0, 8], 5, 0, &[0, 2]),          // overlapping ranges, no close pair
+                ([3, 4], &[0], 1, 1, &[0, 2, 3]),          // exactly at the slop boundary
+                ([10, 11], &[0, 8, 16], 9, 1, &[0, 2, 3]), // only the middle a fits
+                ([2, 3], &[0], 8, 0, &[0, 2, 3]),          // a and c fit, but b does not
             ] {
                 let mut loaded = Vec::new();
                 let count = window.count(
@@ -581,7 +633,7 @@ mod tests {
                         output.clear();
                         output.extend_from_slice(match posting {
                             0 => &c,
-                            2 => &[0],
+                            2 => a,
                             3 => std::slice::from_ref(&b),
                             _ => unreachable!(),
                         });
@@ -592,6 +644,83 @@ mod tests {
                 assert_eq!(count, expected);
             }
         }
+    }
+
+    #[test]
+    fn test_window_precheck_preserves_late_and_wide_matches() {
+        let field = crate::schema::Field::from_field_id(0);
+        let check = |offsets: [usize; 3], lists: [&[u32]; 3]| {
+            let terms: Vec<_> = offsets
+                .into_iter()
+                .zip(["a", "b", "c"].map(|word| Term::from_field_text(field, word)))
+                .collect();
+            let mut matcher = PhraseMatcher::for_terms(&terms, 1);
+            let window = matcher.window.as_mut().unwrap();
+            window.set_segment_postings(0..3);
+            for stop_at_first in [false, true] {
+                let count = window.count(
+                    |i, output| {
+                        output.clear();
+                        output.extend_from_slice(lists[i]);
+                    },
+                    stop_at_first,
+                );
+                assert_eq!(count, 1);
+            }
+        };
+        // Only a late pair fits, after a long interleaved prefix.
+        let a: Vec<u32> = (0..65).map(|i| i * 6).collect();
+        let mut b: Vec<u32> = (0..63).map(|i| i * 6 + 3).collect();
+        b.push(63 * 6 + 1);
+        check([0, 1, 2], [&a, &b, &[63 * 6 + 2]]);
+        // Both aligned positions in the first pair exceed u32::MAX.
+        let max = u32::MAX as usize;
+        check([0, max - 1, max], [&[1], &[u32::MAX], &[u32::MAX]]);
+    }
+
+    #[test]
+    fn test_window_checks_repeated_term_frequency_before_positions() -> crate::Result<()> {
+        use super::super::tests::create_index;
+        use crate::query::{EnableScoring, PhraseQuery};
+
+        // b sorts before a in the intersection, even though a is first in the query.
+        let index = create_index(&["a b", "a a b", "a b", "a a b", "a"])?;
+        let field = index.schema().get_field("text")?;
+        let searcher = index.reader()?.searcher();
+        let segment = searcher.segment_reader(0);
+        for scoring in [
+            EnableScoring::disabled_from_searcher(&searcher),
+            EnableScoring::enabled_from_searcher(&searcher),
+        ] {
+            for slop in [0, 1] {
+                let scorer = |phrase: &str| -> crate::Result<_> {
+                    let terms = phrase
+                        .split_whitespace()
+                        .map(|s| Term::from_field_text(field, s));
+                    let mut query = PhraseQuery::new(terms.collect());
+                    query.set_slop(slop);
+                    Ok(query
+                        .phrase_weight(scoring)?
+                        .phrase_scorer(segment, 1.0)?
+                        .unwrap())
+                };
+                let miss = scorer("a a a b")?;
+                assert_eq!(miss.doc(), TERMINATED);
+                let window = miss.matcher.window.as_ref().unwrap();
+                // Decoding even the first posting would have allocated a position buffer.
+                assert!(window.positions.iter().all(|p| p.capacity() == 0));
+
+                // A skipped document must not affect the next match.
+                let mut hits = scorer("a a b")?;
+                assert_eq!(hits.doc(), 1);
+                assert_eq!(hits.seek(2), 3);
+                if scoring.is_scoring_enabled() {
+                    assert_eq!(hits.phrase_count(), 1);
+                }
+                assert_eq!(hits.advance(), TERMINATED);
+            }
+        }
+        Ok(())
     }
 }
 
